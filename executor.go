@@ -1,11 +1,15 @@
 package fuigo
 
 import (
+	"errors"
+	"flag"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"time"
 
 	esbuild "github.com/evanw/esbuild/pkg/api"
 	"github.com/sopranoworks/npmgo"
@@ -72,7 +76,13 @@ func ExecuteSteps(root string, steps []Step, builtins Builtins) error {
 			return fmt.Errorf("step %d: unsupported command %q", i+1, args[0])
 		}
 		if err != nil {
-			return fmt.Errorf("step %d (%s) failed: %w", i+1, step, err)
+			// The workdir is named even when it is the module root: a step's
+			// paths, and a tool's messages about them, are relative to it.
+			workdir := step.Workdir
+			if workdir == "" {
+				workdir = "."
+			}
+			return fmt.Errorf("step %d (%s, workdir: %s) failed: %w", i+1, step.Command, workdir, err)
 		}
 		builtins.logf("step %d complete", i+1)
 	}
@@ -114,47 +124,108 @@ func runGoStep(dir string, args []string) error {
 	return cmd.Run()
 }
 
-// runNpmgo invokes the built-in npmgo library. Supported form:
+// npmgoStep is a parsed "npmgo install" step: the options it gives npmgo, and
+// whether it only fills the tarball cache.
+type npmgoStep struct {
+	opts      npmgo.Options
+	cacheOnly bool
+}
+
+// parseNpmgoArgs parses the arguments of an npmgo step, which follow "npmgo".
+// The step is "npmgo install" and takes its flags, with the same names, values
+// and defaults as the npmgo CLI (cmd/npmgo), plus fuigo's own --cache-only,
+// which fills the tarball cache for the esbuild step instead of writing
+// node_modules (npmgo.CachePackages). Relative paths are relative to dir, the
+// step's workdir. A flag the step does not know is an error naming it.
 //
-//	npmgo install [--cache-only] [--production] [--lockfile PATH] [--target DIR]
-func runNpmgo(dir string, args []string) error {
+// Which dependencies may run lifecycle scripts is not a step setting: npmgo
+// reads it from the project's package.json trustedDependencies.
+func parseNpmgoArgs(dir string, args []string) (npmgoStep, error) {
 	if len(args) == 0 || args[0] != "install" {
-		return fmt.Errorf("npmgo: expected 'install' subcommand")
+		return npmgoStep{}, fmt.Errorf("npmgo: expected 'install' subcommand")
 	}
-	opts := npmgo.Options{
-		LockfilePath: filepath.Join(dir, "package-lock.json"),
-		TargetDir:    filepath.Join(dir, "node_modules"),
-		Logf:         func(format string, a ...any) { fmt.Printf("npmgo: "+format+"\n", a...) },
+	fs := flag.NewFlagSet("npmgo install", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	var (
+		cacheOnly   = fs.Bool("cache-only", false, "")
+		production  = fs.Bool("production", false, "")
+		cacheDir    = fs.String("cache-dir", "", "")
+		registry    = fs.String("registry", "", "")
+		token       = fs.String("token", "", "")
+		concurrency = fs.Int("concurrency", 8, "")
+		lockfile    = fs.String("lockfile", "package-lock.json", "")
+		target      = fs.String("target", "node_modules", "")
+		timeout     = fs.Duration("timeout", 30*time.Second, "")
+		noScripts   = fs.Bool("ignore-scripts", false, "")
+	)
+	if err := fs.Parse(args[1:]); err != nil {
+		return npmgoStep{}, npmgoFlagError(err, args[1:])
 	}
-	cacheOnly := false
-	rest := args[1:]
-	for i := 0; i < len(rest); i++ {
-		switch rest[i] {
-		case "--cache-only":
-			cacheOnly = true
-		case "--production":
-			opts.Production = true
-		case "--lockfile":
-			if i+1 >= len(rest) {
-				return fmt.Errorf("npmgo: --lockfile requires a value")
+	if fs.NArg() > 0 {
+		return npmgoStep{}, fmt.Errorf("npmgo: unexpected argument %q", fs.Arg(0))
+	}
+	step := npmgoStep{
+		cacheOnly: *cacheOnly,
+		opts: npmgo.Options{
+			LockfilePath:  resolveUnder(dir, *lockfile),
+			TargetDir:     resolveUnder(dir, *target),
+			Registry:      *registry,
+			Token:         *token,
+			Concurrency:   *concurrency,
+			Production:    *production,
+			Timeout:       *timeout,
+			IgnoreScripts: *noScripts,
+			Logf:          func(format string, a ...any) { fmt.Printf("npmgo: "+format+"\n", a...) },
+		},
+	}
+	if *cacheDir != "" {
+		step.opts.CacheDir = resolveUnder(dir, *cacheDir)
+	}
+	return step, nil
+}
+
+// npmgoFlagError words a flag package error the way the step reports flags,
+// naming a flag as it was written.
+func npmgoFlagError(err error, args []string) error {
+	written := func(name string) string {
+		for _, a := range args {
+			if n, _, _ := strings.Cut(strings.TrimLeft(a, "-"), "="); n == name && strings.HasPrefix(a, "-") {
+				return strings.SplitN(a, "=", 2)[0]
 			}
-			i++
-			opts.LockfilePath = resolveUnder(dir, rest[i])
-		case "--target":
-			if i+1 >= len(rest) {
-				return fmt.Errorf("npmgo: --target requires a value")
-			}
-			i++
-			opts.TargetDir = resolveUnder(dir, rest[i])
-		default:
-			return fmt.Errorf("npmgo: unknown flag %q", rest[i])
 		}
+		return "-" + name
 	}
-	if cacheOnly {
-		_, err := npmgo.CachePackages(opts)
+	msg := err.Error()
+	switch {
+	case errors.Is(err, flag.ErrHelp):
+		for _, a := range args {
+			if n := strings.TrimLeft(a, "-"); n == "h" || n == "help" {
+				return fmt.Errorf("npmgo: unknown flag %q", a)
+			}
+		}
+	case strings.HasPrefix(msg, "flag provided but not defined: "):
+		name := strings.TrimLeft(strings.TrimPrefix(msg, "flag provided but not defined: "), "-")
+		return fmt.Errorf("npmgo: unknown flag %q", written(name))
+	case strings.HasPrefix(msg, "flag needs an argument: "):
+		name := strings.TrimLeft(strings.TrimPrefix(msg, "flag needs an argument: "), "-")
+		return fmt.Errorf("npmgo: %s requires a value", written(name))
+	}
+	return fmt.Errorf("npmgo: %v", err)
+}
+
+// runNpmgo invokes the built-in npmgo library for an "npmgo install" step (see
+// parseNpmgoArgs). npmgo's errors are returned as they are: a refusal to run an
+// untrusted dependency's script names the packages and the ways on.
+func runNpmgo(dir string, args []string) error {
+	step, err := parseNpmgoArgs(dir, args)
+	if err != nil {
 		return err
 	}
-	return npmgo.Install(opts)
+	if step.cacheOnly {
+		_, err := npmgo.CachePackages(step.opts)
+		return err
+	}
+	return npmgo.Install(step.opts)
 }
 
 // runEsbuild invokes the built-in esbuild Go API. Supported form:

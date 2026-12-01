@@ -90,6 +90,9 @@ func LoadConfig(dir string) (*Config, error) {
 			return nil, fmt.Errorf("%s: step %d %q must start with one of %s",
 				ConfigFile, i+1, step.Command, strings.Join(allowedCommands, ", "))
 		}
+		if err := checkStepArgs(step.Command); err != nil {
+			return nil, fmt.Errorf("%s: step %d %q: %w", ConfigFile, i+1, step.Command, err)
+		}
 	}
 	return &cfg, nil
 }
@@ -125,6 +128,8 @@ func ValidateConfig(dir string) (found bool, steps int, problems []string) {
 		if !isAllowedCommand(step.Command) {
 			problems = append(problems, fmt.Sprintf(
 				"step %d: command %q not allowed (must start with go/npmgo/esbuild)", n, step.Command))
+		} else if err := checkStepArgs(step.Command); err != nil {
+			problems = append(problems, fmt.Sprintf("step %d: %v", n, err))
 		}
 		if step.Workdir != "" {
 			if err := validateWorkdir(step.Workdir); err != nil {
@@ -133,6 +138,20 @@ func ValidateConfig(dir string) (found bool, steps int, problems []string) {
 		}
 	}
 	return true, len(cfg.Steps), problems
+}
+
+// checkStepArgs checks the arguments of a built-in step whose arguments fuigo
+// parses itself, without running it: an npmgo step's subcommand and flags (see
+// parseNpmgoArgs).
+func checkStepArgs(command string) error {
+	args, err := splitArgs(command)
+	if err != nil {
+		return err
+	}
+	if len(args) > 0 && args[0] == "npmgo" {
+		_, err = parseNpmgoArgs(".", args[1:])
+	}
+	return err
 }
 
 // isAllowedCommand reports whether command's first token is an allowed command.
