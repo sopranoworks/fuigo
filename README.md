@@ -105,8 +105,32 @@ Steps must start with one of three commands:
 - `esbuild` — bundles TS/JSX/CSS (built-in)
 
 `npmgo` and `esbuild` are compiled into fuigo, so a single `go install fuigo`
-gives you npm install + bundling + Go build orchestration. No external commands
-other than `go` are ever executed.
+gives you npm install + bundling + Go build orchestration. fuigo itself executes
+no external command other than `go`; an `npmgo install` step may run npm
+lifecycle scripts, as described below.
+
+### The npmgo step
+
+```
+npmgo install [--cache-only] [--ignore-scripts] [--production] [--lockfile PATH]
+              [--target DIR] [--cache-dir DIR] [--registry URL] [--token TOKEN]
+              [--concurrency N] [--timeout DURATION]
+```
+
+The flags are those of [`npmgo install`](https://github.com/sopranoworks/npmgo),
+with the same meaning and defaults; relative paths are relative to the step's
+workdir. `--cache-only` is fuigo's: it fills npmgo's tarball cache for a later
+bundling step instead of writing `node_modules`. `fuigo --check` rejects any
+other flag by name. (A `--token` in `fuigo.yaml` is committed with it; prefer a
+registry that needs none.)
+
+**Lifecycle scripts.** Since npmgo 0.5.0 an `npmgo install` step runs the
+project's own npm scripts, and a dependency's only if the project's
+`package.json` lists it in `trustedDependencies`. A dependency with an install
+script that is not listed fails the step, and the build, naming each such
+package; list it, or add `--ignore-scripts` to the step to install with no scripts
+at all. fuigo keeps no list of its own. Scripts need `node` on `PATH`. With
+`--cache-only` no script runs. See npmgo's README, "Lifecycle scripts".
 
 ### Running a step in a subdirectory
 
@@ -137,7 +161,9 @@ steps:
 Steps are defined by the module author, in the repository — the same trust
 model as `go install`, which already compiles and runs the module's code. fuigo
 shows the steps and asks before running them; `--yes` skips the prompt. Only
-`go`, `npmgo`, and `esbuild` steps are permitted.
+`go`, `npmgo`, and `esbuild` steps are permitted. An `npmgo install` step runs
+the npm scripts of the project and of the dependencies its `package.json`
+trusts (see above), which are code like the module's own.
 
 ## License
 
